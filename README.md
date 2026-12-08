@@ -1,43 +1,172 @@
-Designed for macos. Fork it for compatibility with other operating systems.
+One palette, every surface: resolve the current desktop theme once, write it into
+the apps you use locally, and push it to other machines over SSH.
 
-This script assumes file paths are standard macos installation file paths.
+## Theme sources
 
-Supported:
+- **Omarchy** (default when present): reads the theme Omarchy has already
+  rendered in `~/.local/state/omarchy/current/theme/` — `colors.toml` for the
+  palette, `ghostty.conf` for the exact 16-colour ANSI map plus cursor and
+  selection colours. No VS Code theme is read, and the palette is used verbatim
+  (the VS Code contrast harmonization is skipped, since Omarchy palettes are
+  authored).
+- **VS Code** (macOS and anything without Omarchy): reads `settings.json` and
+  the active theme extension, exactly as before.
+- `--source auto|omarchy|vscode` selects explicitly; `auto` is the default and
+  prefers Omarchy.
 
-- Cursor GUI
-- Visual Studio Code
-- Antigravity (the Codex clone one)
-- Ghostty
-- Herdr (`~/.config/herdr/config.toml` `[theme.custom]`, applied live via `herdr server reload-config`)
-- Hermes (`$HERMES_HOME/skins/sync-theme.yaml`, activated via `hermes config set display.skin sync-theme`, surfaces repaint live)
-- OpenCode CLI/TUI v2 (`~/.config/opencode/themes/sync-theme.json` + `cli.json` selection; restart opencode to apply)
-- Codex TUI (`$CODEX_HOME/themes/sync-theme.tmTheme` + `[tui] theme`; restart codex to apply)
-- maybe more, I forget.
-Note: This script might require fork for it to work properly if you're missing any of the things it expects to be installed, like Ghostty.
+## Targets
 
-## Multi-device sync over SSH
+- Cursor GUI, VS Code-family forks (only when installed)
+- Ghostty (skipped on Omarchy, which owns its Ghostty theming)
+- Brave / Chromium / Chrome / Edge toolbar colour (managed Chromium policy; on
+  Omarchy it runs `omarchy-theme-set-browser`, which also refreshes running
+  browsers)
+- Discord web app page content (Brave, see below)
+- Herdr, Hermes, OpenCode CLI/TUI (selection set to `system`, like Omarchy), Codex
+  TUI, Antigravity (only when configured)
+- **Home Assistant** (see below)
 
-The resolved theme can be pushed to other machines (macOS or Linux):
+## Home Assistant
+
+The receiver on the HA host writes `themes/omarchy.yaml` into the config dir
+(`/srv/homeassistant/config` by default), then — when a token is available —
+calls `frontend.reload_themes` and `frontend.set_theme(name=omarchy)` on the
+loopback API. The theme name is stable, so switching Omarchy themes never
+requires re-selecting it in Home Assistant.
+
+One-time setup: create a long-lived access token (profile → Security →
+Long-lived access tokens) and store it `0600` at
+`~/.config/theme-sync/home-assistant.token`. Without it the theme is still
+installed, with a warning; reload and selection are skipped.
+
+## Multi-device sync
+
+`~/.config/theme-sync/config.sh` (or `$THEME_SYNC_CONFIG`) supplies defaults so
+a bare `--watch` does everything:
 
 ```sh
-./sync_theme.sh --remote user@host --remote user@other-host
-./sync_theme.sh --watch --remote user@host   # watch mode pushes to remotes too
+THEME_SYNC_SOURCE="auto"
+THEME_SYNC_REMOTES=(
+    # cd into the repo so mise resolves its pinned toolchain when the command
+    # runs from a systemd user unit (cwd=$HOME, no mise.toml there).
+    "cmd:cd $HOME/programming/infrastructure && ./scripts/ssh-as-operator.sh personal ha"
+    # The agent harness runs OpenCode/Herdr/Hermes as the `agent` user, so the
+    # receiver has to run there too. %CMD% is replaced by the receiver command.
+    "cmd:cd $HOME/programming/infrastructure && ./scripts/ssh-as-operator.sh personal agent-harness \"sudo -H -u agent %CMD%\""
+)
+HA_THEME_NAME="omarchy"
+HA_TOKEN_FILE="$HOME/.config/theme-sync/home-assistant.token"
 ```
 
-How it works: colors are resolved once from local VS Code, then piped over a
-single `ssh` connection along with the script itself, which re-runs in
-receiver mode on the remote and applies the theme using that machine's
-platform-appropriate paths (`~/.config` vs `~/Library/Application Support`).
+Remote specs:
 
-Requirements on each remote host:
+- `user@host` — plain `ssh` with `BatchMode=yes`.
+- `cmd:<command>` — anything that behaves like `ssh host <cmd>`; use it for
+  hosts reached through a wrapper (Vault-signed certificates, jump hosts).
+  `%CMD%` is replaced by the receiver command, so the spec can wrap it — e.g.
+  run the receiver as another user with `sudo -H -u agent %CMD%`.
 
-- Key-based SSH auth (the script uses `BatchMode=yes`, so password prompts
-  would fail — especially important in `--watch` mode)
-- `python3` and `jq` installed
+Remotes only apply the targets that exist there; each needs `python3` and `jq`.
+Theme extensions under 15 MB are bundled with the push for editors without a
+CLI.
+
+## Watch and autostart
+
+`--watch` polls the source every 2 s. On Omarchy the fingerprint is
+`theme.name` + `theme.generation`, so a `omarchy theme set` triggers a sync
+(local and all remotes) immediately without a filesystem watcher. Elsewhere it
+polls VS Code settings and the system appearance, as before.
+
+`--install-autostart` writes `~/.config/systemd/user/theme-sync.service`
+(`WantedBy=graphical-session.target` where available, else `default.target`),
+enables it, and starts it. The unit puts `~/.local/bin` and the mise shims on
+PATH so agent CLIs resolve.
+
+## Brave / Chromium
+
+Chromium-family browsers take their toolbar colour from a managed policy:
+`{"BrowserThemeColor": "#1a1b26", "BrowserColorScheme": "device"}` in
+`/etc/brave/policies/managed/color.json` (likewise chromium/chrome/edge).
+
+On Omarchy the sync calls `omarchy-theme-set-browser`, which reads the rendered
+theme, writes every installed browser's `color.json` through Omarchy's
+passwordless sudoers helper, and refreshes running browsers with
+`--refresh-platform-policy`. Elsewhere it writes Brave's policy directly when
+the host allows passwordless sudo.
+
+Brave must already have a managed-policy root; the sync will not create one
+(that would hand the browser a policy root it would not otherwise have). If it
+is missing, the sync prints the one-time fix:
+
+```bash
+sudo install -d -m 0755 /etc/brave/policies/managed
+```
+
+## Discord web app
+
+The Omarchy Discord app is a Brave `--app` window (`omarchy-launch-webapp`), so
+its toolbar already follows the browser policy above. The page content is
+themed separately, because Discord has no way to import a palette:
+
+- A small unpacked extension is written to `~/.config/theme-sync/discord/` and
+  registered in `~/.config/brave-flags.conf`, the same `--load-extension`
+  mechanism Omarchy uses for its own web-app extensions. It injects CSS only —
+  it never calls Discord's API or touches the account, and it matches nothing
+  except `discord.com`, `ptb.discord.com` and `canary.discord.com`.
+- The sync regenerates `theme.css` there from the resolved palette, mapping it
+  onto Discord's `--primary-*`/`--brand-*` scales (hex and the `-hsl` triplet
+  forms) plus the semantic tokens (`--background-*`, `--text-*`, `--interactive-*`,
+  and so on) for both light and dark themes. It also maps Discord's newer
+  100-stop `--neutral-*` design scale — the source of the chat, rail, input,
+  border and text colours in the refreshed UI — and the newer
+  `--interactive-*`, `--input-*` and `--background-surface-*` families. The
+  rules match Discord's `theme-dark`/`theme-midnight`/`theme-light` wrappers, not
+  just `:root`, because that is where Discord declares those variables.
+- The extension re-reads that file every few seconds, so a theme switch repaints
+  a running Discord with no restart.
+
+One-time setup: the `--load-extension` flag is process-wide, so Brave must be
+restarted once after its first registration. The sync says so when it applies.
+After that, palette changes are live.
 
 Notes:
 
-- Remotes only apply targets that exist there; anything missing is skipped.
-- Theme extensions under 15 MB are bundled with the push so editors without a
-  CLI can still get the theme via copy.
+- Discord's Nitro "client themes" are a server-side five-colour gradient, not
+  CSS, and cannot express the palette. If one is active it will fight this
+  sync — set Appearance to a plain Dark/Light theme.
+- Opt out with `DISCORD_SYNC=0` in `~/.config/theme-sync/config.sh`. The
+  extension then keeps applying the last generated palette; remove the
+  `theme-sync/discord` entry from `brave-flags.conf` and delete
+  `~/.config/theme-sync/discord/` to remove it entirely.
+- `DISCORD_EXT_DIR` and `DISCORD_FLAGS_CONF` override the extension directory
+  and the flags file (the latter for Chromium-family browsers with a different
+  flags file). On macOS, or without Brave, the target skips.
+
+## Omarchy-owned targets
+
+On Omarchy the sync deliberately leaves alone the apps Omarchy already themes,
+so the two systems do not fight:
+
+- **Ghostty** — skipped on Omarchy; it renders and owns `~/.config/ghostty`.
+- Everything else (Herdr, Hermes, Codex, Antigravity, Home Assistant, browser
+  policy) still applies.
+
+The same rule runs inside a remote receiver: an Omarchy host themes itself.
+
+OpenCode is handled the way Omarchy does it: its theme is set to `system` and it
+inherits the palette from the terminal (or Herdr panes) that the sync themes. No
+generated OpenCode theme file is written, so there is nothing to keep in sync —
+and a running TUI is reloaded with `SIGUSR2` after the change.
+
+If another tool manages `~/.config/opencode/cli.json` (an Ansible role, a
+dotfiles template), do not let it pin a theme name while the sync owns the
+selection — point it at `sync-theme` or make it stop managing the file,
+otherwise the next converge silently reverts the theme.
+
+## Notes
+
+- A remote push includes the resolved palette and, when configured, the HA
+  token. Only list your own machines.
+- macOS paths (`~/Library/Application Support`) are unchanged; Ghostty and the
+  editor forks still work there.
 - Debugging: `--emit-payload` prints exactly what would be sent to a remote.
