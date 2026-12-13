@@ -21,6 +21,8 @@ the apps you use locally, and push it to other machines over SSH.
 - Brave / Chromium / Chrome / Edge toolbar colour (managed Chromium policy; on
   Omarchy it runs `omarchy-theme-set-browser`, which also refreshes running
   browsers)
+- Brave / Chromium new tab background (solid toolbar colour; tiny unpacked
+  extension, see below)
 - Discord web app page content (Brave, see below)
 - Herdr, Hermes, OpenCode CLI/TUI (selection set to `system`, like Omarchy), Codex
   TUI, Antigravity (only when configured)
@@ -102,6 +104,32 @@ is missing, the sync prints the one-time fix:
 sudo install -d -m 0755 /etc/brave/policies/managed
 ```
 
+## New tab page
+
+Chromium has no policy for the new tab background colour, so the sync writes a
+tiny unpacked extension to `~/.config/theme-sync/newtab/` and registers it in
+`~/.config/brave-flags.conf` with the same `--load-extension` mechanism Omarchy
+uses for its web-app extensions. It overrides the new tab with an otherwise
+empty page painted in the toolbar colour — the rendered `chromium.theme` on
+Omarchy, or `BG` elsewhere — so the tab matches the browser toolbar exactly.
+Every new tab loads the current colour immediately, and an already-open new tab
+repaints within a second because the page re-reads `theme.json`.
+
+Chrome 138+ adds a footer naming an extension that overrides the new tab. It is
+browser UI, not part of the page, and has no policy, so the sync also adds
+`--disable-features=NtpFooter` to the same flags file.
+
+This replaces Brave's own new tab content (shortcuts, cards, background
+images). Opt out with `NEWTAB_SYNC=0` in the config file; remove the
+`theme-sync/newtab` entry and `--disable-features=NtpFooter` from
+`brave-flags.conf`, and delete `~/.config/theme-sync/newtab/` to remove it
+entirely. `NEWTAB_EXT_DIR` and `NEWTAB_FLAGS_CONF` override the extension
+directory and flags file. On macOS, or without Brave, the target skips.
+
+The first registration shares the Discord extension's one-time restart:
+`--load-extension` and `--disable-features` are read when Brave starts. After
+that, palette changes are live immediately.
+
 ## Discord web app
 
 The Omarchy Discord app is a Brave `--app` window (`omarchy-launch-webapp`), so
@@ -126,8 +154,9 @@ themed separately, because Discord has no way to import a palette:
   a running Discord with no restart.
 
 One-time setup: the `--load-extension` flag is process-wide, so Brave must be
-restarted once after its first registration. The sync says so when it applies.
-After that, palette changes are live.
+restarted once after the first registration of the new tab or Discord
+extension. The sync says so when it applies. After that, palette changes are
+live.
 
 Notes:
 
