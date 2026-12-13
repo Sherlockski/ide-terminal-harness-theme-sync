@@ -26,6 +26,8 @@ the apps you use locally, and push it to other machines over SSH.
 - Discord web app page content (Brave, see below)
 - Herdr, Hermes, OpenCode CLI/TUI (selection set to `system`, like Omarchy), Codex
   TUI, Antigravity (only when configured)
+- LazyVim/Neovim (Omarchy's rendered `neovim.lua` spec; running sessions
+  reload live, see below)
 - **Home Assistant** (see below)
 
 ## Home Assistant
@@ -177,6 +179,9 @@ On Omarchy the sync deliberately leaves alone the apps Omarchy already themes,
 so the two systems do not fight:
 
 - **Ghostty** — skipped on Omarchy; it renders and owns `~/.config/ghostty`.
+- **Neovim/LazyVim** — skipped on Omarchy; it renders `theme/neovim.lua`, and
+  `~/.config/nvim/lua/plugins/theme.lua` links to it. A non-Omarchy receiver
+  has no renderer, so it gets the same spec from the push (see below).
 - Everything else (Herdr, Hermes, Codex, Antigravity, Home Assistant, browser
   policy) still applies.
 
@@ -191,6 +196,19 @@ If another tool manages `~/.config/opencode/cli.json` (an Ansible role, a
 dotfiles template), do not let it pin a theme name while the sync owns the
 selection — point it at `sync-theme` or make it stop managing the file,
 otherwise the next converge silently reverts the theme.
+
+## LazyVim on non-Omarchy hosts
+
+Omarchy's theme switch rewrites `theme/neovim.lua`; LazyVim's config change
+detection notices the changed spec and reloads the colorscheme, so a running
+editor follows the desktop theme without a restart.
+
+The agent-harness guest has no Omarchy renderer of its own, so the sync pushes
+the source host's rendered `neovim.lua` and writes it to whatever
+`~/.config/nvim/lua/plugins/theme.lua` points at (or to that file when it is
+not a symlink). LazyVim applies it the same way within about two seconds. If the
+guest has no LazyVim config, the target skips; if the source is VS Code rather
+than Omarchy, there is no rendered spec to push, so it skips too.
 
 ## Notes
 

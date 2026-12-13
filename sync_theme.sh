@@ -220,6 +220,11 @@ DEEP_BG=""
 DARKEST_BG=""
 SECONDARY_FG=""
 MUTED=""
+# Omarchy's rendered LazyVim theme spec (theme/neovim.lua), base64-encoded.
+# Omarchy writes it on the host, but a non-Omarchy receiver has no renderer, so
+# the sync pushes the same spec and the receiver writes it where its LazyVim
+# config looks for it. Base64 keeps the Lua text out of the shell payload.
+NEOVIM_THEME_SPEC_B64=""
 
 # Assigned dynamically in resolve_theme()/load_payload_vars()
 ANSI_Black="" ANSI_Red="" ANSI_Green="" ANSI_Yellow=""
@@ -400,12 +405,23 @@ resolve_theme_omarchy() {
             "terminal.ansiBrightWhite": $bwhite
         }' 2>/dev/null) || COLORS="{}"
 
+    # LazyVim reads this file through
+    # ~/.config/nvim/lua/plugins/theme.lua (a symlink on Omarchy). A receiver
+    # without Omarchy gets the identical spec so its LazyVim tracks the same
+    # colours; running sessions reload it like an Omarchy theme switch does.
+    NEOVIM_THEME_SPEC_B64=""
+    if [ -r "$theme_dir/neovim.lua" ]; then
+        NEOVIM_THEME_SPEC_B64=$(base64 < "$theme_dir/neovim.lua" | tr -d '\r\n')
+    fi
+
     echo "Source theme: Omarchy ${ACTIVE_THEME} ($colors)"
 }
 
 resolve_theme_vscode() {
 
     THEME_SOURCE_RESOLVED="vscode"
+    # No Omarchy-rendered LazyVim spec in this path; apply_neovim skips.
+    NEOVIM_THEME_SPEC_B64=""
 
     # ── 1. Detect active theme and theme preferences from VS Code ────────────
     VSCODE_AUTO_DETECT=$(grep -oE '"window\.autoDetectColorScheme"[[:space:]]*:[[:space:]]*true' "$VSCODE_SETTINGS" | head -1)
@@ -1112,6 +1128,55 @@ PYEOF
     fi
     if [ "$SKIN_CHANGED" = 1 ]; then
         echo "  [note] running Hermes TUIs repaint with in-session /skin sync-theme (or restart)"
+    fi
+}
+
+apply_neovim() {
+    # LazyVim follows its theme the way Omarchy drives it: a lazy.nvim spec
+    # (colorscheme + palette) is loaded from
+    # ~/.config/nvim/lua/plugins/theme.lua, which Omarchy points at its
+    # rendered theme/neovim.lua. The receiver has no Omarchy renderer, so it
+    # writes the spec pushed from the source host to wherever that link points.
+    # LazyVim's 2s change detection reloads running sessions, exactly as it
+    # does after an Omarchy theme switch; no signal or restart is needed.
+    if command -v omarchy >/dev/null 2>&1; then
+        echo "  [debug] Omarchy manages LazyVim theming — skipping"
+        return 0
+    fi
+
+    local theme_file="$HOME/.config/nvim/lua/plugins/theme.lua"
+    if [ ! -e "$theme_file" ] && [ ! -L "$theme_file" ]; then
+        echo "  [debug] LazyVim config not found at $theme_file — skipping"
+        return 0
+    fi
+    if [ -z "$NEOVIM_THEME_SPEC_B64" ]; then
+        echo "  [debug] payload has no rendered Neovim theme — skipping"
+        return 0
+    fi
+
+    local target
+    if [ -L "$theme_file" ]; then
+        target=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$theme_file" 2>/dev/null)
+    else
+        target="$theme_file"
+    fi
+    if [ -z "$target" ]; then
+        echo "  [warn] could not resolve LazyVim theme path ($theme_file)"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$target")"
+    local tmp="$target.st-tmp.$$"
+    if SPEC_B64="$NEOVIM_THEME_SPEC_B64" TMP_PATH="$tmp" python3 -c '
+import base64, os
+data = base64.b64decode(os.environ["SPEC_B64"])
+with open(os.environ["TMP_PATH"], "wb") as f:
+    f.write(data if data.endswith(b"\n") else data + b"\n")
+' && mv -f "$tmp" "$target"; then
+        echo "  LazyVim theme → $target (running sessions reload within ~2s)"
+    else
+        rm -f "$tmp"
+        echo "  [warn] could not write LazyVim theme → $target"
     fi
 }
 
@@ -2345,6 +2410,9 @@ apply_targets() {
     # ── 7c. Hermes TUI/CLI/desktop (skins/sync-theme.yaml, live repaint) ──
     apply_hermes
 
+    # ── 7d. LazyVim (Omarchy's rendered neovim.lua, live reload) ──────────
+    apply_neovim
+
     # ── 8. Install theme extension + sync to fork editors ───────────────────
     # Forks share the VS Code marketplace, so install the extension and set the
     # theme name rather than extracting colours as colorCustomizations.
@@ -2466,6 +2534,7 @@ PAYLOAD_VARS=(
     ANSI_BrightBlue ANSI_BrightMagenta ANSI_BrightCyan ANSI_BrightWhite
     THEME_SOURCE_RESOLVED
     DEEP_BG DARKEST_BG SECONDARY_FG MUTED
+    NEOVIM_THEME_SPEC_B64
     HA_URL HA_THEME_NAME HA_CONFIG_DIR HA_INSECURE HA_TOKEN
 )
 
