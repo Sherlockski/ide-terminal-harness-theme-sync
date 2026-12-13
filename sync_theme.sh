@@ -1414,6 +1414,36 @@ PYEOF
 }
 
 # ── Browser theme colour ────────────────────────────────────────────────────
+# The colour Chromium paints the toolbar, as six hex digits without "#".
+# On Omarchy that is the rendered chromium.theme RGB triplet, which is exactly
+# what omarchy-theme-set-browser feeds the policy; elsewhere it is BG, the value
+# apply_brave writes. The new tab page uses the same value, so both stay in step.
+browser_toolbar_hex() {
+    local setter="${OMARCHY_PATH:-/usr/share/omarchy}/bin/omarchy-theme-set-browser"
+    local hex=""
+
+    if [ -x "$setter" ]; then
+        local rgb theme_file="$OMARCHY_STATE_DIR/theme/chromium.theme"
+        if [ -r "$theme_file" ]; then
+            rgb=$(tr -d '[:space:]' < "$theme_file")
+            if [[ "$rgb" =~ ^([0-9]{1,3}),([0-9]{1,3}),([0-9]{1,3})$ ]] &&
+                (( 10#${BASH_REMATCH[1]} < 256 && 10#${BASH_REMATCH[2]} < 256 && 10#${BASH_REMATCH[3]} < 256 )); then
+                printf '%02x%02x%02x' \
+                    "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))"
+                return 0
+            fi
+        fi
+        hex="1c2027" # browser-policy.sh's default when chromium.theme is unusable
+    else
+        hex=$(printf '%s' "${BG:-}" | tr -d '#[:space:]' | tr '[:upper:]' '[:lower:]')
+    fi
+
+    if [[ "$hex" =~ ^[0-9a-f]{6}$ ]]; then
+        printf '%s' "$hex"
+    fi
+    return 0
+}
+
 # Brave (and Chromium, Chrome, Edge) take the toolbar colour from a managed
 # Chromium policy. On Omarchy, run its own helper, which reads the rendered
 # theme, writes every installed browser's policy through a passwordless sudoers
@@ -1433,7 +1463,7 @@ apply_brave() {
     fi
 
     local hex
-    hex=$(printf '%s' "${BG:-}" | tr -d '#[:space:]' | tr '[:upper:]' '[:lower:]')
+    hex=$(browser_toolbar_hex)
     if ! [[ "$hex" =~ ^[0-9a-f]{6}$ ]]; then
         echo "  [debug] invalid background colour for the browser theme — skipping"
         return 0
@@ -1452,6 +1482,148 @@ apply_brave() {
         echo "         run once: sudo install -d -m 0755 /etc/brave/policies/managed"
     else
         echo "  [debug] Brave not installed — skipping"
+    fi
+}
+
+# ── Unpacked extension registration (Chromium/Brave) ────────────────────────
+# Chromium honours only the last --load-extension line, so merge every listed
+# path into one line and leave the rest of the flags file untouched. Prints
+# CHANGED or UNCHANGED.
+register_extension_flag() {
+    local flags_conf="$1" ext_dir="$2"
+    FLAGS_CONF="$flags_conf" EXT_DIR="$ext_dir" python3 - <<'PYEOF'
+import os
+
+path = os.environ["FLAGS_CONF"]
+ext = os.environ["EXT_DIR"]
+prefix = "--load-extension="
+
+lines = []
+if os.path.exists(path):
+    with open(path) as f:
+        lines = f.read().splitlines()
+
+paths = []
+out = []
+at = None
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith(prefix):
+        if at is None:
+            at = len(out)  # keep the line where it already is
+        for entry in stripped[len(prefix):].split(","):
+            entry = entry.strip()
+            if entry and entry not in paths:
+                paths.append(entry)
+        continue  # merged back below (Chromium honours only the last line)
+    out.append(line)
+
+if ext not in paths:
+    paths.append(ext)
+merged = prefix + ",".join(paths)
+if at is None:
+    out.append(merged)
+else:
+    out.insert(at, merged)
+
+new = "\n".join(out) + "\n"
+old = ""
+if os.path.exists(path):
+    with open(path) as f:
+        old = f.read()
+
+if new == old:
+    print("UNCHANGED")
+else:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(new)
+    print("CHANGED")
+PYEOF
+}
+
+# Ensure a feature appears in a Chromium --disable-features line, merging any
+# existing line (Chromium honours only the last one). Prints CHANGED or
+# UNCHANGED.
+register_disabled_feature() {
+    local flags_conf="$1" feature="$2"
+    FLAGS_CONF="$flags_conf" FEATURE="$feature" python3 - <<'PYEOF'
+import os
+
+path = os.environ["FLAGS_CONF"]
+feature = os.environ["FEATURE"]
+prefix = "--disable-features="
+
+lines = []
+if os.path.exists(path):
+    with open(path) as f:
+        lines = f.read().splitlines()
+
+features = []
+out = []
+at = None
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith(prefix):
+        if at is None:
+            at = len(out)  # keep the line where it already is
+        for entry in stripped[len(prefix):].split(","):
+            entry = entry.strip()
+            if entry and entry not in features:
+                features.append(entry)
+        continue
+    out.append(line)
+
+if feature not in features:
+    features.append(feature)
+merged = prefix + ",".join(features)
+if at is None:
+    out.append(merged)
+else:
+    out.insert(at, merged)
+
+new = "\n".join(out) + "\n"
+old = ""
+if os.path.exists(path):
+    with open(path) as f:
+        old = f.read()
+
+if new == old:
+    print("UNCHANGED")
+else:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(new)
+    print("CHANGED")
+PYEOF
+}
+
+# Whether *this run's* Brave process has an unpacked extension loaded. The flag
+# is read at launch, so a running Brave without it needs one restart. Prints
+# loaded, running (Brave is up but the flag is missing), or closed.
+brave_extension_state() {
+    local ext_dir="$1" loaded=0 brave_running=0 brave_pid
+    if command -v pgrep >/dev/null 2>&1; then
+        for brave_pid in $(pgrep -x brave 2>/dev/null); do
+            brave_running=1
+            [ -r "/proc/$brave_pid/cmdline" ] || continue
+            if tr '\0' '\n' < "/proc/$brave_pid/cmdline" 2>/dev/null |
+                grep -F -- "--load-extension=" | grep -Fq -- "$ext_dir"; then
+                loaded=1
+                break
+            fi
+        done
+    fi
+    if [ "$loaded" = 1 ]; then
+        echo loaded
+    elif [ "$brave_running" = 1 ]; then
+        echo running
+    else
+        echo closed
     fi
 }
 
@@ -1915,78 +2087,167 @@ PYEOF
     fi
 
     # ── Register the extension with Brave (idempotent) ────────────────────
-    local flags_result
-    flags_result=$(FLAGS_CONF="$flags_conf" EXT_DIR="$ext_dir" python3 - <<'PYEOF'
-import os
-
-path = os.environ["FLAGS_CONF"]
-ext = os.environ["EXT_DIR"]
-prefix = "--load-extension="
-
-lines = []
-if os.path.exists(path):
-    with open(path) as f:
-        lines = f.read().splitlines()
-
-paths = []
-out = []
-for line in lines:
-    stripped = line.strip()
-    if stripped.startswith(prefix):
-        for entry in stripped[len(prefix):].split(","):
-            entry = entry.strip()
-            if entry and entry not in paths:
-                paths.append(entry)
-        continue  # merged back below (Chromium honours only the last line)
-    out.append(line)
-
-if ext not in paths:
-    paths.append(ext)
-out.append(prefix + ",".join(paths))
-
-new = "\n".join(out) + "\n"
-old = ""
-if os.path.exists(path):
-    with open(path) as f:
-        old = f.read()
-
-if new == old:
-    print("UNCHANGED")
-else:
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(path, "w") as f:
-        f.write(new)
-    print("CHANGED")
-PYEOF
-)
-
-    if [ "$flags_result" = "CHANGED" ]; then
+    if [ "$(register_extension_flag "$flags_conf" "$ext_dir")" = "CHANGED" ]; then
         echo "  Discord extension registered in $flags_conf"
     fi
 
     # The flag only takes effect when Brave starts; the CSS itself is live.
-    local loaded=0 brave_running=0 brave_pid
-    if command -v pgrep >/dev/null 2>&1; then
-        for brave_pid in $(pgrep -x brave 2>/dev/null); do
-            brave_running=1
-            [ -r "/proc/$brave_pid/cmdline" ] || continue
-            if tr '\0' '\n' < "/proc/$brave_pid/cmdline" 2>/dev/null |
-                grep -F -- "--load-extension=" | grep -Fq -- "$ext_dir"; then
-                loaded=1
-                break
-            fi
-        done
+    case "$(brave_extension_state "$ext_dir")" in
+        loaded) echo "  Discord web app extension loaded" ;;
+        running)
+            echo "  [note] Brave is running without the Discord theme extension;"
+            echo "         close its windows and run 'omarchy restart browser' once to load it"
+            ;;
+        *) echo "  Discord theme extension will load on the next Brave launch" ;;
+    esac
+}
+
+# ── Browser new tab (solid toolbar colour) ──────────────────────────────────
+# Chromium has no policy for the new tab page's background colour, so a tiny
+# unpacked extension overrides it with a plain page painted in the same colour
+# as the toolbar. newtab.html is regenerated from the resolved palette, and the
+# page re-reads theme.json, so every new tab shows the current colour
+# immediately and an open one repaints on the next poll. Only the first
+# registration needs Brave to be restarted once, because --load-extension and
+# --disable-features are process-wide flags.
+apply_browser_newtab() {
+    if [ "${NEWTAB_SYNC:-1}" = "0" ]; then
+        echo "  [debug] NEWTAB_SYNC=0 — skipping new tab background"
+        return 0
     fi
-    if [ "$loaded" = 1 ]; then
-        echo "  Discord web app extension loaded"
-    elif [ "$brave_running" = 1 ]; then
-        echo "  [note] Brave is running without the Discord theme extension;"
-        echo "         close its windows and run 'omarchy restart browser' once to load it"
+    if [ "$IS_MACOS" = 1 ]; then
+        echo "  [debug] new tab background needs a Chromium flags file — skipping on macOS"
+        return 0
+    fi
+    if ! command -v brave >/dev/null 2>&1 && [ ! -d "$HOME/.config/BraveSoftware" ]; then
+        echo "  [debug] Brave not installed — skipping new tab background"
+        return 0
+    fi
+
+    local ext_dir="${NEWTAB_EXT_DIR:-$HOME/.config/theme-sync/newtab}"
+    local flags_conf="${NEWTAB_FLAGS_CONF:-${DISCORD_FLAGS_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/brave-flags.conf}}"
+    local hex
+    hex=$(browser_toolbar_hex)
+    if ! [[ "$hex" =~ ^[0-9a-f]{6}$ ]]; then
+        echo "  [debug] invalid toolbar colour for the new tab background — skipping"
+        return 0
+    fi
+    mkdir -p "$ext_dir"
+
+    local mode="dark"
+    [ "$THEME_MODE" = "THEME_MODE_LIGHT" ] && mode="light"
+
+    # ── Extension shell (static; rewritten only when the version changes) ──
+    if [ ! -f "$ext_dir/manifest.json" ] ||
+        ! grep -q '"version": "1.1.0"' "$ext_dir/manifest.json" 2>/dev/null ||
+        [ ! -f "$ext_dir/newtab.js" ]; then
+        cat > "$ext_dir/manifest.json" <<'EOF'
+{
+  "manifest_version": 3,
+  "name": "Theme Sync — New Tab",
+  "version": "1.1.0",
+  "description": "Paints the new tab page in the synced toolbar colour, this extension is installed by theme-sync",
+  "chrome_url_overrides": {
+    "newtab": "newtab.html"
+  }
+}
+EOF
+        cat > "$ext_dir/newtab.js" <<'EOF'
+// The generated <style> paints the first frame; this keeps an already-open new
+// tab in step when the theme changes, and applies the current colour on load.
+(() => {
+  const apply = (theme) => {
+    if (!theme || !/^#[0-9a-fA-F]{6}$/.test(theme.background || "")) return;
+    document.documentElement.style.backgroundColor = theme.background;
+    if (document.body) document.body.style.backgroundColor = theme.background;
+    document.documentElement.style.colorScheme =
+      theme.mode === "light" ? "light" : "dark";
+  };
+
+  const refresh = async () => {
+    try {
+      const res = await fetch("theme.json", { cache: "no-store" });
+      apply(await res.json());
+    } catch (e) {
+      /* extension reloading or file unavailable — retry next tick */
+    }
+  };
+
+  refresh();
+  setInterval(refresh, 1000);
+})();
+EOF
+    fi
+
+    # ── Solid page, regenerated from the current toolbar colour ───────────
+    local tmp_html
+    tmp_html=$(mktemp "${TMPDIR:-/tmp}/newtab.XXXXXX") || return 0
+    cat > "$tmp_html" <<EOF
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="$mode">
+<title>New Tab</title>
+<style>
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: #$hex;
+  }
+</style>
+</head>
+<body>
+<script src="newtab.js"></script>
+</body>
+</html>
+EOF
+
+    if [ -f "$ext_dir/newtab.html" ] && cmp -s "$tmp_html" "$ext_dir/newtab.html"; then
+        rm -f "$tmp_html"
     else
-        echo "  Discord theme extension will load on the next Brave launch"
+        mv -f "$tmp_html" "$ext_dir/newtab.html"
+        chmod 0644 "$ext_dir/newtab.html" 2>/dev/null || true
+        echo "  New tab background → #$hex ($ext_dir/newtab.html)"
     fi
+
+    # The script re-reads this file, so a theme switch repaints an open new tab.
+    local tmp_json
+    tmp_json=$(mktemp "${TMPDIR:-/tmp}/newtab.XXXXXX") || return 0
+    printf '{"background":"#%s","mode":"%s"}\n' "$hex" "$mode" > "$tmp_json"
+    if [ -f "$ext_dir/theme.json" ] && cmp -s "$tmp_json" "$ext_dir/theme.json"; then
+        rm -f "$tmp_json"
+    else
+        mv -f "$tmp_json" "$ext_dir/theme.json"
+        chmod 0644 "$ext_dir/theme.json" 2>/dev/null || true
+    fi
+
+    # ── Register the extension with Brave (idempotent) ────────────────────
+    if [ "$(register_extension_flag "$flags_conf" "$ext_dir")" = "CHANGED" ]; then
+        echo "  New tab extension registered in $flags_conf"
+    fi
+
+    # Chrome 138+ draws a footer naming whichever extension overrides the new
+    # tab. It is pure browser UI (not part of our page) and has no policy, but
+    # its feature can be disabled with the normal Chromium feature switch.
+    local footer_result
+    footer_result=$(register_disabled_feature "$flags_conf" "NtpFooter")
+    if [ "$footer_result" = "CHANGED" ]; then
+        echo "  New tab footer disabled in $flags_conf"
+    fi
+
+    case "$(brave_extension_state "$ext_dir")" in
+        loaded)
+            echo "  New tab extension loaded"
+            [ "$footer_result" = "CHANGED" ] &&
+                echo "  [note] restart Brave once to hide the new tab footer"
+            ;;
+        running)
+            echo "  [note] Brave is running without the new tab extension;"
+            echo "         close its windows and run 'omarchy restart browser' once to load it"
+            ;;
+        *) echo "  New tab extension will load on the next Brave launch" ;;
+    esac
 }
 
 install_via_cli() {
@@ -2177,7 +2438,10 @@ PYEOF
     # ── 13. Brave/Chromium toolbar colour ──────────────────────────────────
     apply_brave
 
-    # ── 14. Discord web app page content (local CSS extension) ─────────────
+    # ── 14. Brave/Chromium new tab background ──────────────────────────────
+    apply_browser_newtab
+
+    # ── 15. Discord web app page content (local CSS extension) ─────────────
     apply_discord
 
     echo "Sync complete"
@@ -2516,9 +2780,14 @@ main() {
             fi
             echo "Press Ctrl+C to stop."
             echo ""
-            # Run synchronously the first time so the user sees output
-            sync_once
+            # Record the baseline BEFORE the initial sync. A sync can take tens
+            # of seconds (remote pushes); if the theme changes during it, taking
+            # the baseline afterwards would swallow the change and the watcher
+            # would never re-sync it. Compare the next poll against this value
+            # instead. The same rule applies inside the loop below: set the new
+            # baseline before syncing, not after.
             LAST_FINGERPRINT=$(get_theme_fingerprint)
+            sync_once
             while true; do
                 sleep 2
                 CURRENT_FINGERPRINT=$(get_theme_fingerprint)
@@ -2530,9 +2799,9 @@ main() {
                 if [ "$CURRENT_FINGERPRINT" != "$LAST_FINGERPRINT" ]; then
                     echo ""
                     echo "== Theme changed, re-syncing... =="
+                    LAST_FINGERPRINT="$CURRENT_FINGERPRINT"
                     sync_once
                     echo "== Watch resumed =="
-                    LAST_FINGERPRINT=$(get_theme_fingerprint)
                 fi
             done
             ;;
